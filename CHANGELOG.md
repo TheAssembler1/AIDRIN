@@ -16,6 +16,11 @@ All notable changes to AIDRIN are documented here. This project loosely follows
   library only. `examples/sample_data/pdc/` loads the adult sample into a PDC
   server, and `tests/unit/test_pdc_live.py` runs against a real server when one
   is available. See the PDC section of the CLI usage docs.
+- **PDC views.** A `.pdc` descriptor's `"views"` defines columns the PDC server
+  computes with its region analysis API; the first is the magnitude of a
+  vector stored as one object per component
+  (`{"speed": {"magnitude": ["vx", "vy", "vz"]}}`). Needs PDC and PDCpy builds
+  with region analysis support.
 
 ## [2026.11.1] - 2026-11-13
 

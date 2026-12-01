@@ -27,7 +27,22 @@ server runs.
 Objects map to DataFrame columns with the same rules as the Zarr reader: one
 object of up to 2 dimensions, or several 1D objects of equal length. Objects of
 3 or more dimensions are refused rather than flattened. ``selected_keys`` picks
-which of the descriptor's objects to read.
+which of the descriptor's objects and views to read.
+
+``views`` (optional) adds columns that the PDC server derives from other
+objects with PDC's region analysis API, so the client never reads the inputs
+to compute them. The one view so far is the magnitude of a vector stored as
+one object per component::
+
+    "views": {"speed": {"magnitude": ["vx", "vy", "vz"]}}
+
+The components must be FLOAT or DOUBLE objects of the same shape, and must
+already be on the server's storage (written in an earlier server session, or
+flushed): PDC computes the view from storage, and over data still only in the
+server's cache it returns garbage. The server keeps each computed view in an
+object named after its components (see ``view_object_name``), so later reads
+of the same view, from any process, are plain reads. Views need PDCpy and PDC
+builds with region analysis support.
 """
 
 from __future__ import annotations
@@ -88,11 +103,23 @@ def load_descriptor(path: str) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise PDCError(f"PDC descriptor '{path}' must be a JSON object.")
 
-    objects = spec.get("objects")
-    if not isinstance(objects, list) or not objects or not all(isinstance(o, str) and o for o in objects):
-        raise PDCError(f"PDC descriptor '{path}' needs \"objects\": a non-empty list of object names.")
+    views = _load_views(path, spec.get("views"))
+
+    objects = spec.get("objects", [] if views else None)
+    if (
+        not isinstance(objects, list)
+        or not (objects or views)
+        or not all(isinstance(o, str) and o for o in objects)
+    ):
+        raise PDCError(
+            f"PDC descriptor '{path}' needs \"objects\": a non-empty list of object names "
+            "(it may be empty or omitted when \"views\" is given)."
+        )
     if len(set(objects)) != len(objects):
         raise PDCError(f"PDC descriptor '{path}' lists an object more than once.")
+    clashes = sorted(set(objects) & set(views))
+    if clashes:
+        raise PDCError(f"PDC descriptor '{path}': {', '.join(clashes)} is both an object and a view.")
 
     container = spec.get("container")
     if container is not None and (not isinstance(container, str) or not container):
@@ -106,7 +133,75 @@ def load_descriptor(path: str) -> dict[str, Any]:
             tmpdir = os.path.join(os.path.dirname(os.path.abspath(path)), tmpdir)
         tmpdir = os.path.normpath(tmpdir)
 
-    return {"objects": list(objects), "container": container, "pdc_tmpdir": tmpdir}
+    return {"objects": list(objects), "views": views, "container": container, "pdc_tmpdir": tmpdir}
+
+
+VIEW_OPERATIONS = ("magnitude",)
+
+
+def _load_views(path: str, views) -> dict[str, list[str]]:
+    """Validate ``"views"``; returns ``{view name: component object names}``."""
+    if views is None:
+        return {}
+    if not isinstance(views, dict) or not views:
+        raise PDCError(f"PDC descriptor '{path}': \"views\" must be a non-empty object of view definitions.")
+    parsed = {}
+    for name, definition in views.items():
+        if not name:
+            raise PDCError(f"PDC descriptor '{path}': view names must be non-empty.")
+        if not isinstance(definition, dict) or list(definition) != ["magnitude"]:
+            raise PDCError(
+                f"PDC descriptor '{path}': view '{name}' must be {{\"magnitude\": [component, ...]}} "
+                f"(supported operations: {', '.join(VIEW_OPERATIONS)})."
+            )
+        components = definition["magnitude"]
+        if (
+            not isinstance(components, list)
+            or not components
+            or not all(isinstance(c, str) and c for c in components)
+            or len(set(components)) != len(components)
+        ):
+            raise PDCError(
+                f"PDC descriptor '{path}': view '{name}' needs a non-empty list of distinct component "
+                "object names."
+            )
+        parsed[name] = list(components)
+    return parsed
+
+
+VIEW_CONTAINER = "aidrin_views"
+
+
+def magnitude_graph(n_components: int) -> dict[str, Any]:
+    """PDC region-analysis graph: ``magnitude`` = |(c0, ..., c{n-1})| with PDC's built-in.
+
+    The output is lazy, so the server computes it when it is first read.
+    """
+    inputs = [f"c{i}" for i in range(n_components)]
+    return {
+        "name": f"aidrin_vector_magnitude_{n_components}",
+        "states": [{"name": s, "persistence": "persistent"} for s in inputs]
+        + [{"name": "magnitude", "persistence": "persistent", "trigger": "lazy"}],
+        "transformations": [
+            {
+                "name": "vector_magnitude",
+                "device": "CPU",
+                "location": "builtin",
+                "inputs": inputs,
+                "outputs": ["magnitude"],
+            }
+        ],
+    }
+
+
+def view_object_name(components: list[str]) -> str:
+    """Name of the server object that stores the magnitude of ``components``.
+
+    Derived from the components, so a view computed once is reused by every
+    descriptor and process that asks for the same one, and different views
+    never share an object.
+    """
+    return "aidrin.magnitude:" + ",".join(components)
 
 
 def resolve_tmpdir(tmpdir: str | None) -> tuple[str, str]:
@@ -223,6 +318,11 @@ class PDCClient:
     def __init__(self, pdc, tmpdir: str):
         self._pdc = pdc
         self.tmpdir = tmpdir
+        # Analysis graphs stay open for the life of the process: with PDC's
+        # current analysis code, a transfer of a region attached to a closed
+        # graph crashes the client.
+        self._magnitude_graphs: dict[int, Any] = {}
+        self._attached_views: set[str] = set()
 
     @classmethod
     def get(cls, tmpdir: str | None = None) -> PDCClient:
@@ -272,6 +372,91 @@ class PDCClient:
             dtype = None
         return shape, dtype
 
+    def describe_view(self, components: list[str]) -> tuple[int, ...]:
+        """Return the shape of the magnitude of ``components``, checking they can form one."""
+        described = [(name, *self.describe(name)) for name in components]
+        shapes = {shape for _, shape, _ in described}
+        if len(shapes) != 1:
+            raise PDCError(
+                "Magnitude components must have the same shape; got "
+                + ", ".join(f"{name} {shape}" for name, shape, _ in described)
+            )
+        dtypes = {dtype for _, _, dtype in described}
+        if len(dtypes) != 1 or dtypes.pop() not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise PDCError(
+                "Magnitude components must all be FLOAT or all be DOUBLE objects; got "
+                + ", ".join(f"{name} {dtype if dtype is not None else 'unsupported'}" for name, _, dtype in described)
+            )
+        return shapes.pop()
+
+    def read_view(self, components: list[str]) -> np.ndarray:
+        """Have the server compute the magnitude of ``components`` and read it back.
+
+        The result is stored in the object ``view_object_name(components)``,
+        created here on first use. Reading it through an analysis graph makes
+        the server compute it the first time; later reads come from storage.
+        """
+        shape = self.describe_view(components)
+        out = self._view_output(components, shape)
+        name = view_object_name(components)
+        if name not in self._attached_views:
+            graph = self._magnitude_graph(len(components))
+            try:
+                for i, component in enumerate(components):
+                    graph.attach(f"c{i}", self._object(component))
+                graph.attach("magnitude", out)
+            except self._pdc.PDCError as exc:
+                raise PDCError(f"Could not set up the PDC view over {', '.join(components)}: {exc}") from exc
+            self._attached_views.add(name)
+        try:
+            return np.asarray(out.get_data().wait())
+        except self._pdc.PDCError as exc:
+            raise PDCError(f"Computing the magnitude of {', '.join(components)} failed: {exc}") from exc
+
+    def _view_output(self, components: list[str], shape: tuple[int, ...]):
+        name = view_object_name(components)
+        try:
+            out = self._pdc.Object.get(name)
+        except self._pdc.PDCError:
+            prop = self._pdc.Object.Properties(dims=shape, type=self._pdc.Type.DOUBLE)
+            try:
+                return self._view_container().create_object(name, prop)
+            except self._pdc.PDCError as exc:
+                raise PDCError(f"Could not create the PDC view object '{name}': {exc}") from exc
+        if tuple(int(d) for d in out.dims) != shape:
+            raise PDCError(
+                f"PDC view object '{name}' has shape {tuple(out.dims)}, but its components now have shape {shape}."
+            )
+        return out
+
+    def _view_container(self):
+        try:
+            return self._pdc.Container.get(VIEW_CONTAINER)
+        except self._pdc.PDCError:
+            return self._pdc.Container(VIEW_CONTAINER)
+
+    def _magnitude_graph(self, n_components: int):
+        """An open analysis graph computing ``magnitude`` from states ``c0``..``c{n-1}``."""
+        if n_components in self._magnitude_graphs:
+            return self._magnitude_graphs[n_components]
+        graph_cls = getattr(self._pdc, "AnalysisGraph", None)
+        if graph_cls is None:
+            raise PDCError(
+                "PDC views need a PDCpy build with region analysis support (pdc.AnalysisGraph, "
+                "https://github.com/hpc-io/PDCpy/pull/12) and a PDC build that includes it."
+            )
+        # The server reads the graph file itself, and it can always read its own PDC_TMPDIR.
+        path = os.path.join(self.tmpdir, "aidrin_graphs", f"vector_magnitude_{n_components}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(magnitude_graph(n_components), fh, indent=2)
+        try:
+            graph = graph_cls(path)
+        except self._pdc.PDCError as exc:
+            raise PDCError(f"PDC could not load the magnitude analysis graph '{path}': {exc}") from exc
+        self._magnitude_graphs[n_components] = graph
+        return graph
+
     def read(self, name: str) -> np.ndarray:
         """Read a whole object into a NumPy array."""
         obj = self._object(name)
@@ -286,7 +471,7 @@ class PDCClient:
 
 
 class pdcReader(StructuredFileReader):
-    """Read objects from a running PDC server, named by a ``.pdc`` descriptor."""
+    """Read objects, and views derived from them, from a running PDC server named by a ``.pdc`` descriptor."""
 
     def __init__(self, file_path: str, logger, selected_keys=None, client=None):
         super().__init__(file_path, logger)
@@ -307,11 +492,28 @@ class pdcReader(StructuredFileReader):
                 self._client.check_container(spec["container"])
         return self._client
 
+    def _columns(self) -> list[str]:
+        """Objects, then views, in descriptor order."""
+        spec = self._descriptor()
+        return spec["objects"] + list(spec["views"])
+
+    def _describe(self, name: str) -> tuple[tuple[int, ...], np.dtype | None]:
+        components = self._descriptor()["views"].get(name)
+        if components is None:
+            return self._connect().describe(name)
+        # The server stores every magnitude as DOUBLE.
+        return self._connect().describe_view(components), np.dtype(np.float64)
+
+    def _read_column(self, name: str) -> np.ndarray:
+        components = self._descriptor()["views"].get(name)
+        if components is None:
+            return self._connect().read(name)
+        return self._connect().read_view(components)
+
     def _list_datasets(self) -> list[DatasetEntry]:
-        client = self._connect()
         datasets: list[DatasetEntry] = []
-        for name in self._descriptor()["objects"]:
-            shape, dtype = client.describe(name)
+        for name in self._columns():
+            shape, dtype = self._describe(name)
             datasets.append(
                 {
                     "path": name,
@@ -344,14 +546,15 @@ class pdcReader(StructuredFileReader):
         return make_inventory(layout, datasets)
 
     def parse(self):
-        return list(self._descriptor()["objects"])
+        return self._columns()
 
     def get_metadata(self) -> dict[str, Any]:
         spec = self._descriptor()
-        return {"(root)": {"container": spec["container"], "objects": spec["objects"]}}
+        views = {name: {"magnitude": components} for name, components in spec["views"].items()}
+        return {"(root)": {"container": spec["container"], "objects": spec["objects"], "views": views}}
 
     def _selected_objects(self) -> list[str]:
-        objects = self._descriptor()["objects"]
+        objects = self._columns()
         keys = self._explicit_selected_keys
         if keys is None:
             return objects
@@ -367,8 +570,7 @@ class pdcReader(StructuredFileReader):
         return keys or objects
 
     def _frame(self, names: list[str]) -> pd.DataFrame | None:
-        client = self._connect()
-        shapes = {name: client.describe(name)[0] for name in names}
+        shapes = {name: self._describe(name)[0] for name in names}
         entries = [{"ndim": len(s), "shape": s} for s in shapes.values()]
         if not self._can_auto_read(entries):
             self.logger.warning(
@@ -380,10 +582,10 @@ class pdcReader(StructuredFileReader):
             return None
 
         if len(names) == 1 and len(shapes[names[0]]) == 2:
-            data = client.read(names[0])
+            data = self._read_column(names[0])
             df = pd.DataFrame(data, columns=[f"{names[0]}_{i}" for i in range(data.shape[1])])
         else:
-            df = pd.DataFrame({name: client.read(name) for name in names})
+            df = pd.DataFrame({name: self._read_column(name) for name in names})
         return df if not df.empty else None
 
     def read(self):

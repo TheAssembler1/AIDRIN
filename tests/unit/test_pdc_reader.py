@@ -56,6 +56,14 @@ class FakeClient:
         self.reads.append(name)
         return arr
 
+    describe_view = pdc_reader.PDCClient.describe_view
+
+    def read_view(self, components):
+        """What the server computes: the magnitude, as DOUBLE. Components are not read by the client."""
+        self.describe_view(components)
+        self.reads.append(pdc_reader.view_object_name(components))
+        return np.sqrt(sum(self.objects[c].astype(np.float64) ** 2 for c in components))
+
 
 def _write_descriptor(spec, directory=None) -> str:
     fd, path = tempfile.mkstemp(suffix=".pdc", dir=directory)
@@ -70,6 +78,11 @@ def _write_descriptor(spec, directory=None) -> str:
 def _objects():
     n = 6
     return {
+        "vx": np.array([3, 0, 1, 2, 0, 1], dtype=np.float32),
+        "vy": np.array([4, 0, 1, 2, 3, 1], dtype=np.float32),
+        "vz": np.array([0, 5, 1, 1, 4, 1], dtype=np.float32),
+        "gx": np.arange(n * 2, dtype=np.float64).reshape(n, 2),
+        "gy": np.ones((n, 2)),
         "age": np.arange(20, 20 + n, dtype=np.int32),
         "income": np.linspace(1000.0, 2000.0, n),
         "score": (np.arange(n) / 2.0).astype(np.float32),
@@ -88,7 +101,31 @@ class TestLoadDescriptor(unittest.TestCase):
 
     def test_minimal(self):
         spec = load_descriptor(self._path({"objects": ["a", "b"]}))
-        self.assertEqual(spec, {"objects": ["a", "b"], "container": None, "pdc_tmpdir": None})
+        self.assertEqual(spec, {"objects": ["a", "b"], "views": {}, "container": None, "pdc_tmpdir": None})
+
+    def test_views(self):
+        spec = load_descriptor(self._path({"objects": ["vx"], "views": {"speed": {"magnitude": ["vx", "vy"]}}}))
+        self.assertEqual(spec["views"], {"speed": ["vx", "vy"]})
+        only_views = load_descriptor(self._path({"views": {"speed": {"magnitude": ["vx"]}}}))
+        self.assertEqual((only_views["objects"], only_views["views"]), ([], {"speed": ["vx"]}))
+
+    def test_rejects_bad_views(self):
+        bad = [
+            {"objects": ["vx"], "views": {}},
+            {"objects": ["vx"], "views": []},
+            {"objects": ["vx"], "views": {"speed": ["vx", "vy"]}},
+            {"objects": ["vx"], "views": {"speed": {"mean": ["vx"]}}},
+            {"objects": ["vx"], "views": {"speed": {"magnitude": []}}},
+            {"objects": ["vx"], "views": {"speed": {"magnitude": ["vx", "vx"]}}},
+            {"objects": ["vx"], "views": {"speed": {"magnitude": ["vx", ""]}}},
+            {"objects": ["vx"], "views": {"speed": {"magnitude": ["vx"], "extra": 1}}},
+            {"objects": ["speed"], "views": {"speed": {"magnitude": ["vx"]}}},
+            {"objects": [], "views": None},
+        ]
+        for spec in bad:
+            with self.subTest(spec=spec):
+                with self.assertRaises(PDCError):
+                    load_descriptor(self._path(spec))
 
     def test_relative_tmpdir_resolves_against_descriptor(self):
         path = self._path({"objects": ["a"], "pdc_tmpdir": "pdc_tmp"})
@@ -194,6 +231,64 @@ class TestPdcReader(unittest.TestCase):
 
     def test_parse_lists_descriptor_objects(self):
         self.assertEqual(self._reader(["age", "grid"]).parse(), ["age", "grid"])
+
+
+class TestPdcViews(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeClient(_objects())
+
+    def _reader(self, objects, views, selected_keys=None):
+        path = _write_descriptor({"objects": objects, "views": views})
+        self.addCleanup(os.remove, path)
+        return pdcReader(path, _log, selected_keys=selected_keys, client=self.client)
+
+    def test_magnitude_view_is_a_column(self):
+        df = self._reader(["vx", "vy", "vz"], {"speed": {"magnitude": ["vx", "vy", "vz"]}}).read()
+        self.assertEqual(list(df.columns), ["vx", "vy", "vz", "speed"])
+        self.assertEqual(df["speed"].dtype, np.float64)
+        np.testing.assert_allclose(df["speed"], [5, 5, np.sqrt(3), 3, 5, np.sqrt(3)])
+
+    def test_view_alone_does_not_read_components(self):
+        df = self._reader([], {"speed": {"magnitude": ["vx", "vy", "vz"]}}).read()
+        self.assertEqual(list(df.columns), ["speed"])
+        self.assertEqual(self.client.reads, ["aidrin.magnitude:vx,vy,vz"])
+
+    def test_selected_keys_can_pick_a_view(self):
+        reader = self._reader(["vx", "vy"], {"speed": {"magnitude": ["vx", "vy"]}}, selected_keys="speed")
+        df = reader.read()
+        self.assertEqual(list(df.columns), ["speed"])
+        self.assertEqual(self.client.reads, ["aidrin.magnitude:vx,vy"])
+
+    def test_2d_view_splits_into_columns(self):
+        df = self._reader([], {"g": {"magnitude": ["gx", "gy"]}}).read()
+        self.assertEqual(list(df.columns), ["g_0", "g_1"])
+        np.testing.assert_allclose(df.to_numpy(), np.hypot(np.arange(12.0).reshape(6, 2), 1.0))
+
+    def test_inventory_lists_views(self):
+        inv = self._reader(["vx"], {"speed": {"magnitude": ["vx", "vy", "vz"]}}).inventory()
+        self.assertEqual(inv["type"], "legacy")
+        speed = inv["datasets"][1]
+        self.assertEqual((speed["path"], speed["shape"], speed["dtype"]), ("speed", (6,), "float64"))
+        self.assertEqual(self.client.reads, [])
+
+    def test_metadata_lists_views(self):
+        meta = self._reader(["vx"], {"speed": {"magnitude": ["vx", "vy"]}}).get_metadata()
+        self.assertEqual(meta["(root)"]["views"], {"speed": {"magnitude": ["vx", "vy"]}})
+
+    def test_components_must_match(self):
+        cases = [
+            ("same shape", ["vx", "grid"]),
+            ("FLOAT or all be DOUBLE", ["vx", "income"]),  # float32 with float64
+            ("FLOAT or all be DOUBLE", ["age"]),  # int32
+        ]
+        for message, components in cases:
+            with self.subTest(components=components):
+                with self.assertRaisesRegex(PDCError, message):
+                    self._reader([], {"v": {"magnitude": components}}).read()
+
+    def test_missing_component(self):
+        with self.assertRaisesRegex(PDCError, "'nope' not found"):
+            self._reader([], {"v": {"magnitude": ["vx", "nope"]}}).read()
 
 
 class TestReadFileIntegration(unittest.TestCase):
@@ -356,6 +451,106 @@ class TestPDCClient(unittest.TestCase):
         with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
             with self.assertRaisesRegex(PDCError, "Could not connect to a PDC server"):
                 pdc_reader.PDCClient.get(self._server_dir())
+
+
+class _FakeObj:
+    def __init__(self, name, data):
+        self.name, self.data = name, data
+        self.dims = data.shape
+        self.type = types.SimpleNamespace(as_numpy_type=lambda: data.dtype)
+        self.reads = 0
+
+    def get_data(self):
+        self.reads += 1
+        return types.SimpleNamespace(wait=lambda: self.data)
+
+
+def _fake_pdcpy_with_analysis(objects):
+    """Fake PDCpy whose AnalysisGraph records attaches and whose output object computes the magnitude."""
+    fake = _fake_pdcpy(ready=True)
+    store = {name: _FakeObj(name, data) for name, data in objects.items()}
+    fake.graphs = []
+
+    def get(name):
+        if name not in store:
+            raise fake.PDCError(name)
+        return store[name]
+
+    class Container:
+        def __init__(self, name):
+            self.name = name
+
+        @staticmethod
+        def get(name):
+            raise fake.PDCError(name)
+
+        def create_object(self, name, prop):
+            fake.created = (self.name, name, prop)
+            components = [store[c].data for c in name.split(":", 1)[1].split(",")]
+            store[name] = _FakeObj(name, np.sqrt(sum(c.astype(np.float64) ** 2 for c in components)))
+            return store[name]
+
+    class AnalysisGraph:
+        def __init__(self, path):
+            with open(path) as fh:
+                self.spec = json.load(fh)
+            self.attached = []
+            fake.graphs.append(self)
+
+        def attach(self, state, obj):
+            self.attached.append((state, obj.name))
+
+    fake.Object = types.SimpleNamespace(get=get, Properties=lambda dims, type: (dims, type))
+    fake.Type = types.SimpleNamespace(DOUBLE="DOUBLE")
+    fake.Container = Container
+    fake.AnalysisGraph = AnalysisGraph
+    return fake, store
+
+
+class TestPDCClientViews(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmpdir = tmp.name
+        objects = _objects()
+        self.fake, self.store = _fake_pdcpy_with_analysis({c: objects[c] for c in ("vx", "vy", "vz", "age")})
+        self.client = pdc_reader.PDCClient(self.fake, self.tmpdir)
+
+    def test_view_is_computed_through_an_analysis_graph(self):
+        np.testing.assert_allclose(self.client.read_view(["vx", "vy", "vz"]), [5, 5, np.sqrt(3), 3, 5, np.sqrt(3)])
+        (graph,) = self.fake.graphs
+        self.assertEqual(graph.attached, [("c0", "vx"), ("c1", "vy"), ("c2", "vz"), ("magnitude", "aidrin.magnitude:vx,vy,vz")])
+        self.assertEqual(self.fake.created, ("aidrin_views", "aidrin.magnitude:vx,vy,vz", ((6,), "DOUBLE")))
+        self.assertEqual(graph.spec, pdc_reader.magnitude_graph(3))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmpdir, "aidrin_graphs", "vector_magnitude_3.json")))
+        self.assertEqual([self.store[c].reads for c in ("vx", "vy", "vz")], [0, 0, 0])
+
+    def test_graph_and_attachments_are_reused(self):
+        self.client.read_view(["vx", "vy", "vz"])
+        self.client.read_view(["vx", "vy", "vz"])
+        self.client.read_view(["vx", "vy"])
+        two, three = sorted(self.fake.graphs, key=lambda g: len(g.spec["states"]))
+        self.assertEqual(len(self.fake.graphs), 2)
+        self.assertEqual(len(three.attached), 4)
+        self.assertEqual(len(two.attached), 3)
+        self.assertEqual(self.store["aidrin.magnitude:vx,vy,vz"].reads, 2)
+
+    def test_existing_view_object_with_other_shape_is_refused(self):
+        self.store["aidrin.magnitude:vx,vy"] = _FakeObj("aidrin.magnitude:vx,vy", np.zeros(3))
+        with self.assertRaisesRegex(PDCError, "has shape"):
+            self.client.read_view(["vx", "vy"])
+
+    def test_pdcpy_without_analysis_support(self):
+        del self.fake.AnalysisGraph
+        with self.assertRaisesRegex(PDCError, "region analysis support"):
+            self.client.read_view(["vx", "vy"])
+
+    def test_magnitude_graph(self):
+        graph = pdc_reader.magnitude_graph(2)
+        self.assertEqual([s["name"] for s in graph["states"]], ["c0", "c1", "magnitude"])
+        self.assertEqual(graph["states"][-1]["trigger"], "lazy")
+        (t,) = graph["transformations"]
+        self.assertEqual((t["name"], t["inputs"], t["outputs"]), ("vector_magnitude", ["c0", "c1"], ["magnitude"]))
 
 
 class TestConfigurePdcLogging(unittest.TestCase):
