@@ -250,7 +250,7 @@ def test_view_is_computed_by_the_server(dataset, in_process_client, tmp_path):
 @needs_analysis
 def test_view_alone_and_reread(dataset, in_process_client, tmp_path):
     path = _speed_descriptor(tmp_path, dataset)
-    for _ in range(2):  # the second read is served from the stored view
+    for _ in range(2):  # every read is recomputed by the server
         df = read_file((path, "data.pdc", ".pdc", ["speed"]))
         assert list(df.columns) == ["speed"]
         np.testing.assert_allclose(df["speed"].to_numpy(), _expected_speed(dataset))

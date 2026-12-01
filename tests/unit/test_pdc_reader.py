@@ -548,7 +548,7 @@ class TestPDCClientViews(unittest.TestCase):
     def test_magnitude_graph(self):
         graph = pdc_reader.magnitude_graph(2)
         self.assertEqual([s["name"] for s in graph["states"]], ["c0", "c1", "magnitude"])
-        self.assertEqual(graph["states"][-1]["trigger"], "lazy")
+        self.assertEqual((graph["states"][-1]["persistence"], graph["states"][-1]["trigger"]), ("transient", "lazy"))
         (t,) = graph["transformations"]
         self.assertEqual((t["name"], t["inputs"], t["outputs"]), ("vector_magnitude", ["c0", "c1"], ["magnitude"]))
 

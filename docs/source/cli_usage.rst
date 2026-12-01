@@ -105,10 +105,11 @@ the magnitude of a vector stored as one object per component:
 
 ``speed`` then appears as a ``float64`` column next to the objects, in ``aidrin inventory`` and in
 ``--selected-keys`` (``--selected-keys speed`` reads only the view). ``objects`` may be empty when
-only views are wanted. The components must be FLOAT or DOUBLE objects of the same shape. The server
-stores each view in an object named ``aidrin.magnitude:<components>`` in the ``aidrin_views``
-container, computes it on the first read, and serves later reads, from any process, from storage.
-AIDRIN writes the analysis graph into the server's ``PDC_TMPDIR`` (``aidrin_graphs/``).
+only views are wanted. The components must be FLOAT or DOUBLE objects of the same shape. A view is
+never stored: every read makes the server recompute it from the current components, so it always
+reflects them. AIDRIN reads it through an empty object named ``aidrin.magnitude:<components>`` in
+the ``aidrin_views`` container, and writes the analysis graph into the server's ``PDC_TMPDIR``
+(``aidrin_graphs/``).
 
 Views need a PDC build with region analysis (`hpc-io/pdc#317 <https://github.com/hpc-io/pdc/pull/317>`_)
 and a PDCpy build with ``pdc.AnalysisGraph`` (`hpc-io/PDCpy#12 <https://github.com/hpc-io/PDCpy/pull/12>`_).

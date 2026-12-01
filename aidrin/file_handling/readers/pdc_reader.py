@@ -36,10 +36,11 @@ one object per component::
 
     "views": {"speed": {"magnitude": ["vx", "vy", "vz"]}}
 
-The components must be FLOAT or DOUBLE objects of the same shape. The server
-keeps each computed view in an object named after its components (see
-``view_object_name``), so later reads of the same view, from any process, are
-plain reads. Views need PDCpy and PDC builds with region analysis support.
+The components must be FLOAT or DOUBLE objects of the same shape. A view is
+never stored: every read makes the server recompute it from the current
+components and return it in the read. It is read through an empty object named
+after its components (see ``view_object_name``). Views need PDCpy and PDC
+builds with region analysis support.
 """
 
 from __future__ import annotations
@@ -172,13 +173,14 @@ VIEW_CONTAINER = "aidrin_views"
 def magnitude_graph(n_components: int) -> dict[str, Any]:
     """PDC region-analysis graph: ``magnitude`` = |(c0, ..., c{n-1})| with PDC's built-in.
 
-    The output is lazy, so the server computes it when it is first read.
+    ``magnitude`` is a view (a transient output with a lazy trigger): the server
+    recomputes it on every read and never writes it to storage.
     """
     inputs = [f"c{i}" for i in range(n_components)]
     return {
         "name": f"aidrin_vector_magnitude_{n_components}",
         "states": [{"name": s, "persistence": "persistent"} for s in inputs]
-        + [{"name": "magnitude", "persistence": "persistent", "trigger": "lazy"}],
+        + [{"name": "magnitude", "persistence": "transient", "trigger": "lazy"}],
         "transformations": [
             {
                 "name": "vector_magnitude",
@@ -192,11 +194,11 @@ def magnitude_graph(n_components: int) -> dict[str, Any]:
 
 
 def view_object_name(components: list[str]) -> str:
-    """Name of the server object that stores the magnitude of ``components``.
+    """Name of the server object the magnitude of ``components`` is read through.
 
-    Derived from the components, so a view computed once is reused by every
-    descriptor and process that asks for the same one, and different views
-    never share an object.
+    The object never holds data. Its name is derived from the components, so
+    every descriptor and process asking for the same view shares one object,
+    and different views never do.
     """
     return "aidrin.magnitude:" + ",".join(components)
 
@@ -388,9 +390,9 @@ class PDCClient:
     def read_view(self, components: list[str]) -> np.ndarray:
         """Have the server compute the magnitude of ``components`` and read it back.
 
-        The result is stored in the object ``view_object_name(components)``,
-        created here on first use. Reading it through an analysis graph makes
-        the server compute it the first time; later reads come from storage.
+        It is read through the object ``view_object_name(components)``,
+        created here on first use. Every read makes the server recompute it
+        from the current components; nothing is stored.
         """
         shape = self.describe_view(components)
         out = self._view_output(components, shape)

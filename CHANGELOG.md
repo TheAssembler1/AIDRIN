@@ -19,8 +19,9 @@ All notable changes to AIDRIN are documented here. This project loosely follows
 - **PDC views.** A `.pdc` descriptor's `"views"` defines columns the PDC server
   computes with its region analysis API; the first is the magnitude of a
   vector stored as one object per component
-  (`{"speed": {"magnitude": ["vx", "vy", "vz"]}}`). Needs PDC and PDCpy builds
-  with region analysis support.
+  (`{"speed": {"magnitude": ["vx", "vy", "vz"]}}`). Views are recomputed by the
+  server on every read and never stored. Needs PDC and PDCpy builds with region
+  analysis support.
 
 ## [2026.11.1] - 2026-11-13
 
