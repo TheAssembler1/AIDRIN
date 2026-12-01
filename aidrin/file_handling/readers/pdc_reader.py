@@ -36,13 +36,10 @@ one object per component::
 
     "views": {"speed": {"magnitude": ["vx", "vy", "vz"]}}
 
-The components must be FLOAT or DOUBLE objects of the same shape, and must
-already be on the server's storage (written in an earlier server session, or
-flushed): PDC computes the view from storage, and over data still only in the
-server's cache it returns garbage. The server keeps each computed view in an
-object named after its components (see ``view_object_name``), so later reads
-of the same view, from any process, are plain reads. Views need PDCpy and PDC
-builds with region analysis support.
+The components must be FLOAT or DOUBLE objects of the same shape. The server
+keeps each computed view in an object named after its components (see
+``view_object_name``), so later reads of the same view, from any process, are
+plain reads. Views need PDCpy and PDC builds with region analysis support.
 """
 
 from __future__ import annotations
@@ -318,9 +315,8 @@ class PDCClient:
     def __init__(self, pdc, tmpdir: str):
         self._pdc = pdc
         self.tmpdir = tmpdir
-        # Analysis graphs stay open for the life of the process: with PDC's
-        # current analysis code, a transfer of a region attached to a closed
-        # graph crashes the client.
+        # One graph per component count, kept for the life of the process so
+        # each view is attached once and later reads skip the setup.
         self._magnitude_graphs: dict[int, Any] = {}
         self._attached_views: set[str] = set()
 

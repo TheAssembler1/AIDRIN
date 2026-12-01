@@ -112,9 +112,6 @@ AIDRIN writes the analysis graph into the server's ``PDC_TMPDIR`` (``aidrin_grap
 
 Views need a PDC build with region analysis (`hpc-io/pdc#317 <https://github.com/hpc-io/pdc/pull/317>`_)
 and a PDCpy build with ``pdc.AnalysisGraph`` (`hpc-io/PDCpy#12 <https://github.com/hpc-io/PDCpy/pull/12>`_).
-The components must already be on the server's storage, for example written in an earlier server
-session: PDC computes the view from storage, and over data that is still only in the server's cache
-it returns garbage without an error.
 
 PDC's own log output goes to stderr, limited to warnings and errors; set ``PDC_DEBUG=1`` to see
 its full INFO logging as well.

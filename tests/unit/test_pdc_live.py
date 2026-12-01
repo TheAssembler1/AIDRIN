@@ -36,7 +36,12 @@ except ImportError as exc:
     pytest.skip(f"PDCpy is not importable: {exc}", allow_module_level=True)
 
 from aidrin.file_handling.file_parser import ReaderReturnedNone, read_file  # noqa: E402
-from aidrin.file_handling.readers.pdc_reader import PDCClient, PDCError, check_server  # noqa: E402
+from aidrin.file_handling.readers.pdc_reader import (  # noqa: E402
+    PDCClient,
+    PDCError,
+    check_server,
+    view_object_name,
+)
 
 _TMPDIR = os.environ.get("PDC_TMPDIR")
 if not _TMPDIR:
@@ -81,6 +86,10 @@ def dataset(tmp_path_factory):
         f"flag_{tag}": (np.arange(N) % 2).astype(np.uint8),
         f"grid_{tag}": np.arange(N * 3, dtype=np.float64).reshape(N, 3),
         f"short_{tag}": np.arange(5, dtype=np.int64),
+        # vector components for the magnitude view tests
+        f"vx_{tag}": rng.normal(size=N).astype(np.float32),
+        f"vy_{tag}": rng.normal(size=N).astype(np.float32),
+        f"vz_{tag}": rng.normal(size=N).astype(np.float32),
     }
     npz = tmp_path_factory.mktemp("pdc") / "arrays.npz"
     np.savez(npz, **arrays)
@@ -94,6 +103,10 @@ def dataset(tmp_path_factory):
     PDCClient.get(_TMPDIR)
     for name in arrays:
         pdc.Object.get(name).delete()
+    try:
+        pdc.Object.get(view_object_name([f"{c}_{tag}" for c in ("vx", "vy", "vz")])).delete()
+    except pdc.PDCError:
+        pass
     # PDCpy marks Container._delete() as not actually deleting yet; try anyway
     # so the container goes once PDCpy fixes it.
     try:
@@ -127,6 +140,19 @@ def _names(dataset, *keys):
     return [f"{key}_{dataset['tag']}" for key in keys]
 
 
+needs_analysis = pytest.mark.skipif(
+    not hasattr(pdc, "AnalysisGraph"), reason="PDCpy has no pdc.AnalysisGraph (region analysis support)"
+)
+
+
+def _speed_descriptor(tmp_path, dataset, objects=()):
+    return _descriptor(tmp_path, list(objects), views={"speed": {"magnitude": _names(dataset, "vx", "vy", "vz")}})
+
+
+def _expected_speed(dataset):
+    return np.sqrt(sum(dataset["arrays"][n].astype(np.float64) ** 2 for n in _names(dataset, "vx", "vy", "vz")))
+
+
 def _cli(*args):
     return subprocess.run(
         [sys.executable, "-m", "aidrin.headless.cli", *args], capture_output=True, text=True, env=_env(), timeout=120
@@ -157,6 +183,19 @@ def test_cli_missing_object_fails_cleanly(dataset, client_port_free, tmp_path):
     result = _cli("run", "completeness", _descriptor(tmp_path, [f"missing_{dataset['tag']}"]))
     assert result.returncode == 1
     assert f"PDC object 'missing_{dataset['tag']}' not found" in result.stderr
+
+
+@needs_analysis
+def test_cli_view(dataset, client_port_free, tmp_path):
+    path = _speed_descriptor(tmp_path, dataset)
+    inventory = _cli("inventory", path)
+    assert inventory.returncode == 0, inventory.stderr
+    assert [(d["path"], d["shape"], d["dtype"]) for d in json.loads(inventory.stdout)["datasets"]] == [
+        ("speed", [N], "float64")
+    ]
+    result = _cli("run", "completeness", path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["Overall Completeness"] == 1.0
 
 
 # In-process tests: these connect this process to PDC for the rest of the run.
@@ -195,3 +234,23 @@ def test_missing_container(dataset, in_process_client, tmp_path):
     path = _descriptor(tmp_path, _names(dataset, "age"), container=f"missing_{dataset['tag']}")
     with pytest.raises(PDCError, match="container .* not found"):
         read_file((path, "data.pdc", ".pdc"))
+
+
+@needs_analysis
+def test_view_is_computed_by_the_server(dataset, in_process_client, tmp_path):
+    components = _names(dataset, "vx", "vy", "vz")
+    df = read_file((_speed_descriptor(tmp_path, dataset, components), "data.pdc", ".pdc"))
+    assert list(df.columns) == components + ["speed"]
+    assert df["speed"].dtype == np.float64
+    np.testing.assert_allclose(df["speed"].to_numpy(), _expected_speed(dataset))
+    for name in components:
+        np.testing.assert_array_equal(df[name].to_numpy(), dataset["arrays"][name])
+
+
+@needs_analysis
+def test_view_alone_and_reread(dataset, in_process_client, tmp_path):
+    path = _speed_descriptor(tmp_path, dataset)
+    for _ in range(2):  # the second read is served from the stored view
+        df = read_file((path, "data.pdc", ".pdc", ["speed"]))
+        assert list(df.columns) == ["speed"]
+        np.testing.assert_allclose(df["speed"].to_numpy(), _expected_speed(dataset))
